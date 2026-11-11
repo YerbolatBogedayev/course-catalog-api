@@ -1,38 +1,91 @@
 # Course Catalog API
 
-FastAPI backend for the course catalog (Labs 4 and 5 of Advanced Web
-Technologies). Data lives in memory: likes and enrollments reset every time
-the server restarts.
+FastAPI backend for the course catalog (Labs 4-7 of Advanced Web
+Technologies). The data lives in PostgreSQL: SQLAlchemy 2.1 describes the
+tables and runs the queries, and Alembic keeps the schema changes in
+migrations. Likes and enrollments survive a server restart.
 
 ## How to run
+
+You need Python 3.11 or newer and PostgreSQL 16 or newer.
+
+Once, as the `postgres` superuser, create the role and the database:
+
+```sql
+CREATE ROLE catalog_app LOGIN PASSWORD 'change-me';
+CREATE DATABASE course_catalog OWNER catalog_app;
+```
+
+Then, from the project folder:
 
 ```bash
 # macOS / Linux
 python3 -m venv .venv
 source .venv/bin/activate
+cp .env.example .env
 
 # Windows (PowerShell)
 python -m venv .venv
 .venv\Scripts\Activate.ps1
+Copy-Item .env.example .env
 
 pip install -r requirements.txt
+alembic upgrade head
+psql -h localhost -U catalog_app -d course_catalog -v ON_ERROR_STOP=1 -f seed.sql
+alembic check
 fastapi dev main.py
 ```
 
 Server: http://localhost:8000 · Docs: http://localhost:8000/docs
+
+The password `change-me` is for teaching; in a real project, passwords are
+never put into the repository. `.env` is not committed to git, `.env.example`
+is. `seed.sql` clears the tables first, so use it only on a training database.
 
 ## Routes
 
 | Method | Path | What it does |
 | --- | --- | --- |
 | GET | `/` | health check |
-| GET | `/courses` | list; query: `is_elective`, `sort` (`popular` / `title`), `page`, `page_size` |
+| GET | `/courses` | list; query: `is_elective`, `level`, `sort` (`popular` / `title`), `page`, `page_size` |
 | GET | `/courses/{course_id}` | one course, or 404 `{"detail": "Course not found"}` |
-| POST | `/courses/{course_id}/like` | +1 like, returns the updated course (404 if unknown) |
-| POST | `/enrollments` | body `{"courseId", "studentName"}` -> 201 with an `id`; 422 if the name is shorter than 2 characters; 404 if the course is unknown |
-| GET | `/enrollments` | all enrollments created since the last restart |
+| POST | `/courses/{course_id}/like` | +1 like with one `UPDATE ... RETURNING`, returns the updated course (404 if unknown) |
+| POST | `/students` | body `{"name", "email"}` -> 201 with an `id`; 409 if the email is taken; 422 if the name is shorter than 2 characters |
+| POST | `/enrollments` | body `{"courseId", "studentId"}` -> 201; 404 if the course or the student is unknown; 409 if already enrolled |
+| GET | `/enrollments` | all enrollments with the course title and the student's name (JOIN) |
+| GET | `/stats/courses` | the number of enrollments per course, including zero (LEFT JOIN) |
 
-## What changed in Lab 5
+## What changed in the API
+
+- The data now lives in PostgreSQL instead of the `COURSES` list and the
+  `ENROLLMENTS` list in memory. Restarting the server no longer resets
+  anything: after a like (`api-design` went from 11 to 12) and a restart, the
+  course still had 12 likes.
+- `POST /enrollments` now takes `studentId` instead of `studentName`, because
+  `enrollments.student_id` is a foreign key to `students`. A student has to be
+  created first with `POST /students`, then enrolled. The enrollment form in
+  the Lab 5 frontend still sends `studentName`, so it gets 422 until the
+  frontend is updated.
+- New routes: `POST /students` (201, the id is issued by the database) and
+  `GET /stats/courses` (the number of enrollments per course, including
+  zero). `GET /enrollments` now returns `courseTitle` and `studentName`
+  next to the ids, taken with a JOIN.
+- TODO: what the `level` field is and how the filter works;
+- TODO: how database constraint violations turn into responses.
+
+Example responses:
+
+`POST /students` with `{"name": "Nurlan Abenov", "email": "nurlan@example.com"}`
+```json
+{"name": "Nurlan Abenov", "email": "nurlan@example.com", "id": 4}
+```
+
+`POST /enrollments` with `{"courseId": "web-security", "studentId": 4}`
+```json
+{"id": 7, "courseId": "web-security", "studentId": 4, "enrolledAt": "..."}
+```
+
+## Earlier changes (Lab 5)
 
 - **CORS.** `CORSMiddleware` allows exactly one origin, `http://localhost:3000`
   (scheme + host + port, no trailing slash). Without it the browser hides the
@@ -40,23 +93,90 @@ Server: http://localhost:8000 · Docs: http://localhost:8000/docs
   (the filter, the like button, the enrollment form). Requests made by the
   Next.js *server* are not affected by CORS.
 - **camelCase in JSON.** `CamelModel` (`alias_generator=to_camel`,
-  `validate_by_name=True`, `validate_by_alias=True`) makes Python keep
-  `is_elective` while JSON uses `isElective`. Query parameters are not renamed
-  (`?is_elective=true`).
-- **Three new routes**, with example responses:
+  `validate_by_name=True`, `validate_by_alias=True`, `from_attributes=True`)
+  makes Python keep `is_elective` while JSON uses `isElective`. Query
+  parameters are not renamed (`?is_elective=true`).
 
-`POST /courses/web-security/like`
-```json
-{"id": "web-security", "title": "Web Security Essentials", "description": "JWT/OAuth2, XSS, CSRF, and SQL injection defense.", "credits": 4, "isElective": false, "likes": 22}
-```
+## Observations
 
-`POST /enrollments` with `{"courseId": "web-security", "studentName": "Aigerim"}`
-```json
-{"courseId": "web-security", "studentName": "Aigerim", "id": 1}
-```
+**Course routes.** `GET /courses?is_elective=false&page_size=3` returned the
+three non-elective courses with 24, 21 and 19 likes, and `page=2` returned the
+fourth one, `databases-postgresql` (15 likes). The SQL in the server log showed
+the filter as `WHERE courses.is_elective = false`, the sorting as
+`ORDER BY courses.likes DESC, courses.id` and the page as `LIMIT ... OFFSET ...`,
+with the values passed separately from the query text.
+`GET /courses/no-such-course` returned 404 `Course not found`.
 
-`GET /enrollments`
-```json
-[{"courseId": "web-security", "studentName": "Aigerim", "id": 1}]
-```
-| 1 | the `uq` template in `naming_convention` changed to `%(table_name)s_%(column_0_name)s_unique` | `check_models.py` printed `names only in models: ['enrollments_course_id_unique', 'students_email_unique']` and `names only in database: ['enrollments_course_id_student_id_key', 'students_email_key']`. | The models now generate different constraint names than the ones PostgreSQL chose in Lab 6, so the same two UNIQUE constraints appear on both sides under different names. Also, `%(column_0_name)s` takes only the first column, so the name of the pair constraint lost `student_id`. The data was not affected, but Alembic would offer to recreate the constraints, and the API (step 5) would not find `students_email_key` in the error. | I restored the template `%(table_name)s_%(column_0_N_name)s_key` and ran `check_models.py` again: `none` on both lines. |
+**Like.** `POST /courses/{id}/like` runs one `UPDATE courses SET likes =
+likes + 1 ... RETURNING ...` followed by `COMMIT`. After the `COMMIT` the log
+also shows a `SELECT`: SQLAlchemy treats the object as stale after a commit
+and reloads the row to build the response. It is not an error.
+
+**Transactions in the log.** Every read request shows `BEGIN (implicit)` at
+the start and `ROLLBACK` at the end: the session opens a transaction by
+itself and rolls it back when it is closed. For a read this costs nothing.
+Without `db.commit()` a change would not be saved for the same reason.
+
+**Students and enrollments.** `POST /students` returned 201 with an id issued
+by the database. `POST /enrollments` with `web-security` and that student
+returned 201, and `enrolled_at` was filled in by the database
+(`DEFAULT now()`). `GET /enrollments` ran one query with two JOINs, the same
+as in `queries.sql` of Lab 6.
+
+**The `count(*)` trap.** In `/stats/courses` I replaced
+`func.count(Enrollment.id)` with `func.count()`. The courses without
+enrollments, which had 0, now showed 1. A `LEFT JOIN` produces one row with
+empty values for a course with no enrollments, and `count(*)` counts rows,
+while `count(Enrollment.id)` skips empty values. I restored
+`count(Enrollment.id)` and the zeros came back.
+
+## Migrations
+
+| Command | What it does |
+|---------|--------------|
+| `alembic upgrade head` | applies all the missing migrations |
+| `alembic downgrade -1` | rolls back the last migration |
+| `alembic current` | shows the version of the database |
+| `alembic history` | shows the chain of migrations |
+| `alembic revision --autogenerate -m "text"` | writes a draft from models vs. database |
+| `alembic check` | reports whether the models and the database have diverged |
+| `alembic upgrade 0001:0002 --sql` | prints the SQL of a migration without running it |
+| `alembic stamp head` | marks the database as up to date without running migrations |
+
+## Experiment log
+
+| # | Experiment | What I saw | Cause | How I fixed it |
+|---|------------|------------|-------|----------------|
+| 1 | the `uq` template in `naming_convention` changed to `%(table_name)s_%(column_0_name)s_unique` | `check_models.py` printed `names only in models: ['enrollments_course_id_unique', 'students_email_unique']` and `names only in database: ['enrollments_course_id_student_id_key', 'students_email_key']`. | The models now generate different constraint names than the ones PostgreSQL chose in Lab 6, so the same two UNIQUE constraints appear on both sides under different names. Also, `%(column_0_name)s` takes only the first column, so the name of the pair constraint lost `student_id`. The data was not affected, but Alembic would offer to recreate the constraints, and the API would not find `students_email_key` in the error. | I restored the template `%(table_name)s_%(column_0_N_name)s_key` and ran `check_models.py` again: `none` on both lines. |
+| 2 | `min_length` removed from `StudentIn`, name `N` | TODO | TODO | TODO |
+| 3 | a typo in a constraint name in the dictionary | TODO | TODO | TODO |
+| 4 | `title` without `NOT NULL` in the database, `alembic check` | TODO | TODO | TODO |
+| 5 | automatic migration `0002` on existing data | TODO | TODO | TODO |
+| 6 | `import models` commented out in `env.py` | TODO | TODO | TODO |
+| 7 | a `phone` field in the model without a migration | TODO | TODO | TODO |
+| 8 | two migrations from one revision | TODO | TODO | TODO |
+
+## Decisions
+
+- TODO: the API response is chosen by the constraint name rather than by
+  SQLSTATE, and the error is caught after `commit` rather than checked in
+  advance with a `SELECT`. Why?
+- A like is incremented with `UPDATE courses SET likes = likes + 1` and not by
+  reading the number into the program, because two simultaneous requests
+  would read the same value, both would write the same new value, and one
+  like would be lost. With `likes = likes + 1` the database does the adding
+  itself, and it locks the row while it does, so the second request adds to
+  the result of the first.
+- TODO: migration `0002` is split into three steps. Why?
+
+## Migration 0002 self-check
+
+| What to check | Result |
+|---------------|--------|
+| Goal and steps | TODO |
+| Data | TODO |
+| Renames and drops | TODO |
+| Rollback | TODO |
+| Verification | TODO |
+| History | TODO |
+| Application | TODO |
