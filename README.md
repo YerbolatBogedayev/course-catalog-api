@@ -70,8 +70,12 @@ is. `seed.sql` clears the tables first, so use it only on a training database.
   `GET /stats/courses` (the number of enrollments per course, including
   zero). `GET /enrollments` now returns `courseTitle` and `studentName`
   next to the ids, taken with a JOIN.
-- TODO: what the `level` field is and how the filter works;
-- TODO: how database constraint violations turn into responses.
+- Database constraint violations are turned into API responses by the
+  constraint name (`exc.orig.diag.constraint_name`): an existing email or a
+  repeated enrollment gives 409, an unknown course or student gives 404, and a
+  name that is too short gives 422 from Pydantic before the database. An
+  unknown violation stays a 500, because it means a bug in the code.
+- TODO: what the `level` field is and how the filter works.
 
 Example responses:
 
@@ -83,6 +87,11 @@ Example responses:
 `POST /enrollments` with `{"courseId": "web-security", "studentId": 4}`
 ```json
 {"id": 7, "courseId": "web-security", "studentId": 4, "enrolledAt": "..."}
+```
+
+`POST /students` with an email that already exists
+```json
+{"detail": "Student with this email already exists"}
 ```
 
 ## Earlier changes (Lab 5)
@@ -130,6 +139,12 @@ empty values for a course with no enrollments, and `count(*)` counts rows,
 while `count(Enrollment.id)` skips empty values. I restored
 `count(Enrollment.id)` and the zeros came back.
 
+**Error check.** `python try_errors.py` printed `5 of 5 as expected`: 409 for
+a taken email and for a repeated enrollment, 404 for an unknown course and for
+an unknown student, and 422 for a name that is too short. For the rejected
+inserts the log shows `INSERT` followed by `ROLLBACK`: the database refused
+the row and nothing was saved.
+
 ## Migrations
 
 | Command | What it does |
@@ -148,8 +163,8 @@ while `count(Enrollment.id)` skips empty values. I restored
 | # | Experiment | What I saw | Cause | How I fixed it |
 |---|------------|------------|-------|----------------|
 | 1 | the `uq` template in `naming_convention` changed to `%(table_name)s_%(column_0_name)s_unique` | `check_models.py` printed `names only in models: ['enrollments_course_id_unique', 'students_email_unique']` and `names only in database: ['enrollments_course_id_student_id_key', 'students_email_key']`. | The models now generate different constraint names than the ones PostgreSQL chose in Lab 6, so the same two UNIQUE constraints appear on both sides under different names. Also, `%(column_0_name)s` takes only the first column, so the name of the pair constraint lost `student_id`. The data was not affected, but Alembic would offer to recreate the constraints, and the API would not find `students_email_key` in the error. | I restored the template `%(table_name)s_%(column_0_N_name)s_key` and ran `check_models.py` again: `none` on both lines. |
-| 2 | `min_length` removed from `StudentIn`, name `N` | TODO | TODO | TODO |
-| 3 | a typo in a constraint name in the dictionary | TODO | TODO | TODO |
+| 2 | `min_length` removed from `StudentIn`, name `N` | `POST /students` with `{"name": "N", "email": "n@example.com"}` returned `500 Internal Server Error`. The server log ended with `psycopg.errors.CheckViolation` and `violates check constraint "students_name_check"`. The row was not saved. | Without the Pydantic check the request reached the database, and the `CHECK` stopped the row, so the data stayed intact. But `students_name_check` is not in `CONSTRAINT_ERRORS`, so `raise_http_error` took it for a bug in the code and answered 500. The right answer for the client is 422 from Pydantic, before the database; the `CHECK` is only the second line of defense. | I restored `name: str = Field(min_length=2)`; `try_errors.py` printed `5 of 5 as expected` again, and the "name too short" case returned 422. |
+| 3 | a typo in a constraint name in the dictionary | `POST /students` with the existing email `aigerim@example.com` returned `500 Internal Server Error`. The server log named the real constraint: `duplicate key value violates unique constraint "students_email_key"`. | The response is chosen by an exact match of the constraint name. The key in `CONSTRAINT_ERRORS` was changed to `students_email_uniq`, so there was no match and the violation was treated as unknown. The database did its job and refused the duplicate; only our dictionary was wrong. | I restored the key `students_email_key`; the "email already taken" case returned 409 again. |
 | 4 | `title` without `NOT NULL` in the database, `alembic check` | TODO | TODO | TODO |
 | 5 | automatic migration `0002` on existing data | TODO | TODO | TODO |
 | 6 | `import models` commented out in `env.py` | TODO | TODO | TODO |
@@ -158,9 +173,16 @@ while `count(Enrollment.id)` skips empty values. I restored
 
 ## Decisions
 
-- TODO: the API response is chosen by the constraint name rather than by
-  SQLSTATE, and the error is caught after `commit` rather than checked in
-  advance with a `SELECT`. Why?
+- The API response is chosen by the constraint name, not by the message text
+  or by SQLSTATE: the text depends on the version and the language, and
+  SQLSTATE `23505` means "uniqueness violated" for any `UNIQUE`, while we have
+  two of them (the email and the pair course + student). The name tells them
+  apart exactly, which is why the names in the models must match the names in
+  the database (experiments 1 and 3). The error is caught after `commit()` and
+  not checked in advance with a `SELECT`, because between the check and the
+  insert another request can take the email, so the check goes stale. It is
+  safer to try the insert and handle the refusal: the database is the only
+  reliable judge.
 - A like is incremented with `UPDATE courses SET likes = likes + 1` and not by
   reading the number into the program, because two simultaneous requests
   would read the same value, both would write the same new value, and one
