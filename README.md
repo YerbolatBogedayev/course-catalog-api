@@ -75,7 +75,9 @@ is. `seed.sql` clears the tables first, so use it only on a training database.
   repeated enrollment gives 409, an unknown course or student gives 404, and a
   name that is too short gives 422 from Pydantic before the database. An
   unknown violation stays a 500, because it means a bug in the code.
-- TODO: what the `level` field is and how the filter works.
+- `level` is a new required field of a course (`beginner`, `intermediate` or
+  `advanced`), returned in every course response. `GET /courses?level=beginner`
+  filters by it; the filter combines with `is_elective`, sorting and pages.
 
 Example responses:
 
@@ -166,7 +168,7 @@ the row and nothing was saved.
 | 2 | `min_length` removed from `StudentIn`, name `N` | `POST /students` with `{"name": "N", "email": "n@example.com"}` returned `500 Internal Server Error`. The server log ended with `psycopg.errors.CheckViolation` and `violates check constraint "students_name_check"`. The row was not saved. | Without the Pydantic check the request reached the database, and the `CHECK` stopped the row, so the data stayed intact. But `students_name_check` is not in `CONSTRAINT_ERRORS`, so `raise_http_error` took it for a bug in the code and answered 500. The right answer for the client is 422 from Pydantic, before the database; the `CHECK` is only the second line of defense. | I restored `name: str = Field(min_length=2)`; `try_errors.py` printed `5 of 5 as expected` again, and the "name too short" case returned 422. |
 | 3 | a typo in a constraint name in the dictionary | `POST /students` with the existing email `aigerim@example.com` returned `500 Internal Server Error`. The server log named the real constraint: `duplicate key value violates unique constraint "students_email_key"`. | The response is chosen by an exact match of the constraint name. The key in `CONSTRAINT_ERRORS` was changed to `students_email_uniq`, so there was no match and the violation was treated as unknown. The database did its job and refused the duplicate; only our dictionary was wrong. | I restored the key `students_email_key`; the "email already taken" case returned 409 again. |
 | 4 | `title` without `NOT NULL` in the database, `alembic check` | After `ALTER TABLE courses ALTER COLUMN title DROP NOT NULL`, `alembic check` printed `Detected NOT NULL on column 'courses.title'` and ended with `FAILED: New upgrade operations detected: [[('modify_nullable', None, 'courses', 'title', ...)]]`. After `ALTER COLUMN title TYPE varchar(100)` it reported `modify_type` (VARCHAR(100) in the database against Text in the model). | `alembic check` compares the models with the real database. The model says `title` is required text, so a manual change in the database (a dropped NOT NULL, another type) is a difference. The command exits with an error, which is how it is used in CI: a mismatch between the models and the database stops the build. | I restored `SET NOT NULL` and `TYPE text`; `alembic check` printed `No new upgrade operations detected.` again. |
-| 5 | automatic migration `0002` on existing data | TODO | TODO | TODO |
+| 5 | automatic migration `0002` on existing data | `alembic upgrade head` failed with `psycopg.errors.NotNullViolation: column "level" of relation "courses" contains null values` (the SQL was `ALTER TABLE courses ADD COLUMN level TEXT NOT NULL`). `alembic current` still showed `0001`. | Autogenerate compares schemas, not data. It wrote `add_column` with `nullable=False`, but the table already had six rows and there was no value for them. | The migration rolled back entirely, so nothing was changed. I rewrote `upgrade()` in three steps: add the column with NULL, fill the rows with `UPDATE ... CASE`, then `alter_column(nullable=False)`. |
 | 6 | `import models` commented out in `env.py` | TODO | TODO | TODO |
 | 7 | a `phone` field in the model without a migration | TODO | TODO | TODO |
 | 8 | two migrations from one revision | TODO | TODO | TODO |
@@ -189,7 +191,13 @@ the row and nothing was saved.
   like would be lost. With `likes = likes + 1` the database does the adding
   itself, and it locks the row while it does, so the second request adds to
   the result of the first.
-- TODO: migration `0002` is split into three steps. Why?
+- Migration `0002` is split into three steps because a required column cannot
+  be added to a table that already holds rows: there is no value for them, and
+  the database refuses (`NotNullViolation`). So I add the column with NULL
+  allowed, fill the existing rows with a rule I chose (elective courses get
+  `beginner`, the rest `intermediate`), and only then forbid NULL. The whole
+  migration runs in one transaction, so a failure at any step leaves the
+  database at version `0001`.
 
 ## Migration 0002 self-check
 

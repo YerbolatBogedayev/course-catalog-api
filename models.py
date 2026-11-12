@@ -31,6 +31,7 @@ class Course(Base):
     enrollments: Mapped[list["Enrollment"]] = relationship(
         back_populates="course", passive_deletes=True
     )
+    level: Mapped[str]
 
 
 class Student(Base):
