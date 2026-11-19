@@ -9,6 +9,7 @@ from strawberry.fastapi import BaseContext, GraphQLRouter
 from strawberry.types import Info
 
 from db import get_db
+import services
 from models import Course, Enrollment, Student
 
 
@@ -81,5 +82,54 @@ class Query:
         return info.context.db.scalars(stmt).all()
 
 
-schema = strawberry.Schema(query=Query)
+@strawberry.type
+class UserError:
+    code: str
+    message: str
+
+
+@strawberry.input
+class EnrollInput:
+    course_id: strawberry.ID
+    student_id: strawberry.ID
+
+
+@strawberry.type
+class EnrollPayload:
+    enrollment: EnrollmentType | None = None
+    user_errors: list[UserError] = strawberry.field(default_factory=list)
+
+
+@strawberry.type
+class LikePayload:
+    course: CourseType | None = None
+    user_errors: list[UserError] = strawberry.field(default_factory=list)
+
+
+def as_user_errors(err: services.ServiceError) -> list[UserError]:
+    return [UserError(code=err.code, message=err.message)]
+
+
+@strawberry.type
+class Mutation:
+    @strawberry.mutation
+    def enroll(self, info: Info, input: EnrollInput) -> EnrollPayload:
+        try:
+            enrollment = services.enroll(
+                info.context.db, input.course_id, int(input.student_id)
+            )
+        except services.ServiceError as err:
+            return EnrollPayload(user_errors=as_user_errors(err))
+        return EnrollPayload(enrollment=enrollment)
+
+    @strawberry.mutation
+    def like_course(self, info: Info, id: strawberry.ID) -> LikePayload:
+        try:
+            course = services.like_course(info.context.db, id)
+        except services.ServiceError as err:
+            return LikePayload(user_errors=as_user_errors(err))
+        return LikePayload(course=course)
+
+
+schema = strawberry.Schema(query=Query, mutation=Mutation)
 graphql_app = GraphQLRouter(schema, context_getter=get_context)
