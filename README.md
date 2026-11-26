@@ -1,9 +1,8 @@
-# Course Catalog API
+# course-catalog-api
 
-FastAPI backend for the course catalog (Labs 4-7 of Advanced Web
-Technologies). The data lives in PostgreSQL: SQLAlchemy 2.1 describes the
-tables and runs the queries, and Alembic keeps the schema changes in
-migrations. Likes and enrollments survive a server restart.
+Backend of the course catalog: FastAPI, SQLAlchemy 2.1, PostgreSQL, Alembic and
+GraphQL on Strawberry as a second entrance (Labs 4–8, "Advanced Web Technologies").
+REST and GraphQL work with one database and one services layer (`services.py`).
 
 ## How to run
 
@@ -36,196 +35,171 @@ alembic check
 fastapi dev main.py
 ```
 
-Server: http://localhost:8000 · Docs: http://localhost:8000/docs
+REST docs: http://localhost:8000/docs. GraphiQL: http://localhost:8000/graphql.
 
-The password `change-me` is for teaching; in a real project, passwords are
-never put into the repository. `.env` is not committed to git, `.env.example`
-is. `seed.sql` clears the tables first, so use it only on a training database.
+Check scripts (with the server running, in a second window):
+`python try_errors.py` (5 of 5), `python try_graphql.py` (8 of 8),
+`python try_n_plus_1.py` (3 and 3 SQL queries per GraphQL request),
+`python try_protection.py` and `python measure.py` (the "My courses" screen
+through REST and through GraphQL).
 
-To check the error responses, start the server and run `python try_errors.py`
-in a second window (it expects the data from `seed.sql`).
-
-## Routes
-
-| Method | Path | What it does |
-| --- | --- | --- |
-| GET | `/` | health check |
-| GET | `/courses` | list; query: `is_elective`, `level`, `sort` (`popular` / `title`), `page`, `page_size` |
-| GET | `/courses/{course_id}` | one course, or 404 `{"detail": "Course not found"}` |
-| POST | `/courses/{course_id}/like` | +1 like with one `UPDATE ... RETURNING`, returns the updated course (404 if unknown) |
-| POST | `/students` | body `{"name", "email"}` -> 201 with an `id`; 409 if the email is taken; 422 if the name is shorter than 2 characters |
-| POST | `/enrollments` | body `{"courseId", "studentId"}` -> 201; 404 if the course or the student is unknown; 409 if already enrolled |
-| GET | `/enrollments` | all enrollments with the course title and the student's name (JOIN) |
-| GET | `/stats/courses` | the number of enrollments per course, including zero (LEFT JOIN) |
+The password `change-me` is for training; real projects don't commit passwords.
+`seed.sql` clears the tables first, so use it only on a training database.
+`more_students.sql` adds 17 students for the N+1 experiment: run it once, and
+restore the starting data with `seed.sql`.
 
 ## What changed in the API
 
-- The data now lives in PostgreSQL instead of the `COURSES` list and the
-  `ENROLLMENTS` list in memory. Restarting the server no longer resets
-  anything: after a like (`api-design` went from 11 to 12) and a restart, the
-  course still had 12 likes.
-- `POST /enrollments` now takes `studentId` instead of `studentName`, because
-  `enrollments.student_id` is a foreign key to `students`. A student has to be
-  created first with `POST /students`, then enrolled. The enrollment form in
-  the Lab 5 frontend still sends `studentName`, so it gets 422 until the
-  frontend is updated.
-- New routes: `POST /students` (201, the id is issued by the database) and
-  `GET /stats/courses` (the number of enrollments per course, including
-  zero). `GET /enrollments` now returns `courseTitle` and `studentName`
-  next to the ids, taken with a JOIN.
-- `level` is a new required field of a course (`beginner`, `intermediate` or
-  `advanced`), returned in every course response. `GET /courses?level=beginner`
-  filters by it; the filter combines with `is_elective`, sorting and pages.
-- Database constraint violations are turned into API responses by the
-  constraint name (`exc.orig.diag.constraint_name`): an existing email or a
-  repeated enrollment gives 409, an unknown course or student gives 404, and a
-  name that is too short gives 422 from Pydantic before the database. An
-  unknown violation stays a 500, because it means a bug in the code.
+- REST errors now use Problem Details (RFC 9457): content type
+  `application/problem+json`, with `type`, `title`, `status`, `detail` and
+  `instance`. The rules and their errors live in `services.py` (a `ServiceError`
+  with a code such as `EMAIL_TAKEN`), and `problem.py` translates the code into a
+  status and a `type` such as `.../already-enrolled`. Unknown addresses and wrong
+  methods also answer in this format. A Pydantic validation error (a name that is
+  too short) still comes in the old FastAPI format.
+- A new `/graphql` address (Strawberry) works alongside REST. GraphiQL is the
+  query editor that the server returns to a browser GET request; an ordinary
+  client sends a POST with JSON. The database session is created per request
+  through the context, as in the REST routes.
+- The schema has the `Course`, `Student` and `Enrollment` types, linked to each
+  other (a student has `enrollments`, an enrollment has a `course` and a
+  `student`), and the queries `courses`, `course`, `students`, `student` and
+  `enrollments`. The whole "My courses" screen is one query with three levels of
+  nesting.
+- Mutations `enroll` and `likeCourse` take one `input` (or an id) and return a
+  payload with `userErrors`. An expected rule error (already enrolled, unknown
+  course or student) arrives in `data`, in `userErrors`, with the same code that
+  REST turns into 409 or 404: it is an ordinary answer, not a failed request.
+  An unexpected error or an error in the query text arrives in `errors`. Both
+  kinds come with HTTP status 200. Mutations are accepted only with POST: a
+  mutation sent with GET gets a real 400.
+- The `X-SQL-Queries` header (`counter.py`) holds the number of SQL queries the
+  server ran for that HTTP request. A middleware puts a new counter into a
+  `ContextVar` before the request, and a listener on the SQLAlchemy
+  `before_cursor_execute` event adds one before every query. It is a measuring
+  tool: neither the response status nor the size of the JSON shows N+1, only
+  this number does.
+- Protection of `/graphql` (extensions in `graphql_api.py`): the depth of a query
+  is at most 5 (`QueryDepthLimiter`), a query may have at most 10 aliases
+  (`MaxAliasesLimiter`), `limit` must be from 1 to 100 (`check_limit`), an `id`
+  must be a number (`parse_id`), and the text of unexpected errors is replaced
+  with `Unexpected error.` (`MaskErrors`). The `GRAPHQL_INTROSPECTION` variable
+  in `.env` controls introspection: it is on by default, and with `false` the
+  server adds `DisableIntrospection` and rejects `__schema` queries.
+- Two new REST routes, needed for the REST version of the "My courses" screen:
+  `GET /students/{id}` returns one student (404 `student-not-found` if there is
+  none), and `GET /students/{id}/enrollments` returns the student's enrollments
+  with the course titles. `measure.py` compares the REST and GraphQL versions of
+  the screen.
 
-Example responses:
+## Example queries
 
-`POST /students` with `{"name": "Nurlan Abenov", "email": "nurlan@example.com"}`
-```json
-{"name": "Nurlan Abenov", "email": "nurlan@example.com", "id": 4}
+The "My courses" query (in the GraphiQL Variables panel: `{"id": "2"}`):
+
+```graphql
+query MyCourses($id: ID!) {
+  student(id: $id) {
+    name
+    enrollments {
+      id
+      course { title credits level }
+    }
+  }
+}
 ```
 
-`POST /enrollments` with `{"courseId": "web-security", "studentId": 4}`
-```json
-{"id": 7, "courseId": "web-security", "studentId": 4, "enrolledAt": "..."}
+It returns the student `Daniyar Bekov` and three enrollments, each with the title,
+credits and level of its course.
+
+The `enroll` mutation (Variables: `{"input": {"courseId": "ai-integration", "studentId": "3"}}`):
+
+```graphql
+mutation Enroll($input: EnrollInput!) {
+  enroll(input: $input) {
+    enrollment { id enrolledAt course { title } }
+    userErrors { code message }
+  }
+}
 ```
 
-`POST /students` with an email that already exists
+The answer when student 3 is already enrolled (status 200, no `errors`):
+
 ```json
-{"detail": "Student with this email already exists"}
+{
+  "data": {
+    "enroll": {
+      "enrollment": null,
+      "userErrors": [
+        {
+          "code": "ALREADY_ENROLLED",
+          "message": "Student is already enrolled in this course"
+        }
+      ]
+    }
+  }
+}
 ```
 
-## Earlier changes (Lab 5)
+The same event in REST is `409` with `application/problem+json` and the type
+`.../already-enrolled`; an unknown course gives `COURSE_NOT_FOUND` in GraphQL and
+`404` `.../course-not-found` in REST.
 
-- **CORS.** `CORSMiddleware` allows exactly one origin, `http://localhost:3000`
-  (scheme + host + port, no trailing slash). Without it the browser hides the
-  backend's responses from the Next.js pages that call it from the client side
-  (the filter, the like button, the enrollment form). Requests made by the
-  Next.js *server* are not affected by CORS.
-- **camelCase in JSON.** `CamelModel` (`alias_generator=to_camel`,
-  `validate_by_name=True`, `validate_by_alias=True`, `from_attributes=True`)
-  makes Python keep `is_elective` while JSON uses `isElective`. Query
-  parameters are not renamed (`?is_elective=true`).
+## REST vs GraphQL comparison
 
-## Observations
+The "My courses" screen of student 2; numbers from `measure.py`, starting data.
 
-**Course routes.** `GET /courses?is_elective=false&page_size=3` returned the
-three non-elective courses with 24, 21 and 19 likes, and `page=2` returned the
-fourth one, `databases-postgresql` (15 likes). The SQL in the server log showed
-the filter as `WHERE courses.is_elective = false`, the sorting as
-`ORDER BY courses.likes DESC, courses.id` and the page as `LIMIT ... OFFSET ...`,
-with the values passed separately from the query text.
-`GET /courses/no-such-course` returned 404 `Course not found`.
+| Criterion | REST | GraphQL | Source |
+|-----------|------|---------|--------|
+| Requests and rounds per screen | 5 requests in 2 rounds (the course codes are known only after round 1) | 1 request in 1 round | `measure.py`, step 8 |
+| Bytes in the responses | 1145 (whole student, enrollment and course objects, with fields the screen does not show) | 339 (only the fields in the query) | `measure.py`, step 8 |
+| SQL queries per screen | 5 | 3 | `measure.py`, `X-SQL-Queries` |
+| SQL growth with more students | grows with the number of courses of the student (one query per course) | before DataLoaders: 7 and 7 on 3 students, 27 and 24 on 20 students for one POST; after them: 3 and 3 on both | `try_n_plus_1.py`, experiments 4–5 |
+| Error in the query text | HTTP status: 404 for an unknown address, 422 for invalid parameters | status 200, `data: null`, the `errors` key with a `Did you mean` hint | experiments 1 and 8 |
+| Expected rule error (repeated enrollment) | 409, `application/problem+json`, `type` ending `already-enrolled` | status 200, `userErrors[0].code = ALREADY_ENROLLED` | steps 1 and 4 |
+| HTTP cache | a GET has its own URL, so browsers, proxies and CDNs can cache it | everything goes to one URL by POST, so ordinary HTTP caching does not apply | lecture section 14 |
+| Protection from "expensive" queries | each route has its own query and limit, so the cost is fixed in advance | the client writes the query, so depth, aliases, argument values and error text need their own limits | experiments 6 and 7 |
 
-**Like.** `POST /courses/{id}/like` runs one `UPDATE courses SET likes =
-likes + 1 ... RETURNING ...` followed by `COMMIT`. After the `COMMIT` the log
-also shows a `SELECT`: SQLAlchemy treats the object as stale after a commit
-and reloads the row to build the response. It is not an error.
-
-**Transactions in the log.** Every read request shows `BEGIN (implicit)` at
-the start and `ROLLBACK` at the end: the session opens a transaction by
-itself and rolls it back when it is closed. For a read this costs nothing.
-Without `db.commit()` a change would not be saved for the same reason.
-
-**Students and enrollments.** `POST /students` returned 201 with an id issued
-by the database. `POST /enrollments` with `web-security` and that student
-returned 201, and `enrolled_at` was filled in by the database
-(`DEFAULT now()`). `GET /enrollments` ran one query with two JOINs, the same
-as in `queries.sql` of Lab 6.
-
-**The `count(*)` trap.** In `/stats/courses` I replaced
-`func.count(Enrollment.id)` with `func.count()`. The courses without
-enrollments, which had 0, now showed 1. A `LEFT JOIN` produces one row with
-empty values for a course with no enrollments, and `count(*)` counts rows,
-while `count(Enrollment.id)` skips empty values. I restored
-`count(Enrollment.id)` and the zeros came back.
-
-**Error check.** `python try_errors.py` printed `5 of 5 as expected`: 409 for
-a taken email and for a repeated enrollment, 404 for an unknown course and for
-an unknown student, and 422 for a name that is too short. For the rejected
-inserts the log shows `INSERT` followed by `ROLLBACK`: the database refused
-the row and nothing was saved.
-
-**Existing database and `alembic stamp`.** The tables already existed from
-Lab 6, so `alembic upgrade head` failed with `DuplicateTable` (the transaction
-rolled back, the data was safe). `alembic stamp head` only wrote `0001` into
-`alembic_version`, and the following `alembic check` printed `No new upgrade
-operations detected.`, which means the Lab 6 schema and the models match.
-
-**Migration cycle.** `alembic downgrade -1` dropped the `level` column, and
-`alembic upgrade head` created it again and filled it by the rule from the
-migration. The values came back only because a rule determines them: if users
-had chosen levels by hand, the rollback would have destroyed their choice.
-
-**Starting from scratch.** I dropped the database, created it again, and ran
-`alembic upgrade head` (both migrations in a row), `seed.sql` and
-`alembic check`. `try_errors.py` printed `5 of 5 as expected`, and
-`/stats/courses` showed the same numbers as before.
-
-## Migrations
-
-| Command | What it does |
-|---------|--------------|
-| `alembic upgrade head` | applies all the missing migrations |
-| `alembic downgrade -1` | rolls back the last migration |
-| `alembic current` | shows the version of the database |
-| `alembic history` | shows the chain of migrations |
-| `alembic revision --autogenerate -m "text"` | writes a draft from models vs. database |
-| `alembic check` | reports whether the models and the database have diverged |
-| `alembic upgrade 0001:0002 --sql` | prints the SQL of a migration without running it |
-| `alembic stamp head` | marks the database as up to date without running migrations |
+**Conclusion.** I would leave simple screens with a known shape on REST: a list of
+courses or one course needs one query, caches well and is cheap to protect. I would
+choose GraphQL for screens like "My courses", where the data comes from several
+related objects and the client needs a few fields: it took 1 request instead of 5
+and 339 bytes instead of 1145, and with DataLoaders it needs 3 SQL queries
+regardless of how many students there are. The price is extra work on the server:
+DataLoaders against N+1 (27 and 24 queries before them), protection against deep
+and heavy queries, and a client that checks `errors` because the status is 200.
 
 ## Experiment log
 
 | # | Experiment | What I saw | Cause | How I fixed it |
 |---|------------|------------|-------|----------------|
-| 1 | the `uq` template in `naming_convention` changed to `%(table_name)s_%(column_0_name)s_unique` | `check_models.py` printed `names only in models: ['enrollments_course_id_unique', 'students_email_unique']` and `names only in database: ['enrollments_course_id_student_id_key', 'students_email_key']`. | The models now generate different constraint names than the ones PostgreSQL chose in Lab 6, so the same two UNIQUE constraints appear on both sides under different names. Also, `%(column_0_name)s` takes only the first column, so the name of the pair constraint lost `student_id`. The data was not affected, but Alembic would offer to recreate the constraints, and the API would not find `students_email_key` in the error. | I restored the template `%(table_name)s_%(column_0_N_name)s_key` and ran `check_models.py` again: `none` on both lines. |
-| 2 | `min_length` removed from `StudentIn`, name `N` | `POST /students` with `{"name": "N", "email": "n@example.com"}` returned `500 Internal Server Error`. The server log ended with `psycopg.errors.CheckViolation` and `violates check constraint "students_name_check"`. The row was not saved. | Without the Pydantic check the request reached the database, and the `CHECK` stopped the row, so the data stayed intact. But `students_name_check` is not in `CONSTRAINT_ERRORS`, so `raise_http_error` took it for a bug in the code and answered 500. The right answer for the client is 422 from Pydantic, before the database; the `CHECK` is only the second line of defense. | I restored `name: str = Field(min_length=2)`; `try_errors.py` printed `5 of 5 as expected` again, and the "name too short" case returned 422. |
-| 3 | a typo in a constraint name in the dictionary | `POST /students` with the existing email `aigerim@example.com` returned `500 Internal Server Error`. The server log named the real constraint: `duplicate key value violates unique constraint "students_email_key"`. | The response is chosen by an exact match of the constraint name. The key in `CONSTRAINT_ERRORS` was changed to `students_email_uniq`, so there was no match and the violation was treated as unknown. The database did its job and refused the duplicate; only our dictionary was wrong. | I restored the key `students_email_key`; the "email already taken" case returned 409 again. |
-| 4 | `title` without `NOT NULL` in the database, `alembic check` | After `ALTER TABLE courses ALTER COLUMN title DROP NOT NULL`, `alembic check` printed `Detected NOT NULL on column 'courses.title'` and ended with `FAILED: New upgrade operations detected: [[('modify_nullable', None, 'courses', 'title', ...)]]`. | `alembic check` compares the models with the real database. The model says `title` is required text, so a manual change in the database is a difference. The command exits with an error, which is how it is used in CI: a mismatch between the models and the database stops the build. | I restored `SET NOT NULL` (and the `text` type); `alembic check` printed `No new upgrade operations detected.` again. |
-| 5 | automatic migration `0002` on existing data | `alembic upgrade head` failed with `psycopg.errors.NotNullViolation` (the message said that column "level" of relation "courses" contains NULL values); the SQL was `ALTER TABLE courses ADD COLUMN level TEXT NOT NULL`. `alembic current` still showed `0001`. | Autogenerate compares schemas, not data. It wrote `add_column` with `nullable=False`, but the table already had six rows and there was no value for them. | The migration rolled back entirely, so nothing was changed. I rewrote `upgrade()` in three steps: add the column with NULL allowed, fill the rows with `UPDATE ... CASE`, then `alter_column(nullable=False)`. |
-| 6 | `import models` commented out in `env.py` | With the import active, my first attempt produced an empty migration (`pass`). With the import commented out, `alembic revision --autogenerate -m "oops"` printed `Detected removed index 'enrollments_student_id_idx' on 'enrollments'` and `Detected removed table` for `enrollments`, `courses` and `students`. The generated `upgrade()` contained `drop_index` and three `drop_table` calls. | Without `import models` the model classes are never imported, so they do not register in `Base.metadata`. Alembic compared an empty schema with the database and decided that all three tables are superfluous. Applying such a migration would delete all the data. | I did not run `upgrade`. I deleted `0003_oops.py` and restored the `import models` line; `alembic check` is clean again. Lesson: read the autogenerated file before applying it; a `drop_table` in an ordinary migration is a reason to stop. |
-| 7 | a `phone` field in the model without a migration | `alembic check` printed `Detected added column 'students.phone'` and ended with `FAILED: New upgrade operations detected: [('add_column', None, 'students', Column('phone', ...`. | The model has a column that the database does not have: the model was changed and the migration was forgotten. A colleague's or a server's database would still be the old one. | I deleted the added line from `Student`, and `alembic check` printed `No new upgrade operations detected.` again. In real work I would run `alembic revision --autogenerate` and commit the migration together with the model change. |
-| 8 | two migrations from one revision | After creating `0003` and `0004` from `0002`, `alembic heads` printed two heads, and `alembic upgrade head` failed with `Multiple head revisions are present for given argument 'head'`. | Two developers in different branches each created a correct migration from the same `0002`. After merging the branches, the history has two heads and Alembic does not know which one to apply. | `alembic merge heads -m "merge phone and language" --rev-id 0005` created a merge migration with two parents; after it `alembic heads` showed one head. The branches touched different tables, so the merge was empty. I deleted the three experimental files afterwards, and `alembic heads` printed `0002 (head)` again. |
+| 1 | a typo in a field name, an argument name in `snake_case` | `{ course(id: "api-design") { titel } }` returned `data: null` and `errors`: `Cannot query field 'titel' on type 'Course'. Did you mean 'title', 'level', or 'likes'?` with `locations` (line 1, column 30). In the browser's Network tab the `graphql` request had status **200**. `courses(is_elective: true)` gave `Unknown argument 'is_elective' on field 'Query.courses'. Did you mean 'isElective'?`. REST for comparison: `/courses/no-such` gave 404 with Problem Details. | The engine checks the query against the schema before execution and refuses, but GraphQL reports query errors in the body, not in the HTTP status. Argument names in the schema are camelCase (Strawberry converts them from `snake_case`). | I fixed the names (`title`, `isElective`). Lesson: status 200 guarantees nothing, so a client must check for `errors`. |
+| 2 | `\| None` removed from the `course` query, a nonexistent course | With `-> CourseType` (the schema became `course(id: ID!): Course!`), `{ course(id: "nope") { title } }` returned `Cannot return null for non-nullable field Query.course.` with `path: ["course"]` instead of `{"data": {"course": null}}`; the server window showed a `TypeError` with the same text. With two aliases, `{ a: course(id: "api-design") { title } b: course(id: "nope") { title } }`, the answer was `data: null` and one error with `path: ["b"]`: field `a` worked, but its result vanished together with everything else. | A `!` field is a promise to the client that the value is never null, so a missing course breaks the promise and is treated as a server error. By the null propagation rule, a value that cannot be null passes the null up to the nearest parent that may be null; here that parent is the whole `data`. | I put `\| None` back: `course` is `Course` without `!` again, and the same two-alias query returned `{"data": {"a": {"title": "API Design: REST vs GraphQL"}, "b": null}}`. Lesson: the `!` sign should be given only where the value is always there. |
+| 3 | a mutation with the GET method | The address `/graphql?query={course(id:"api-design"){title likes}}` opened in the browser returned 200 and the data (12 likes after my earlier test mutation). The same address with `mutation{likeCourse(id:"api-design"){course{likes}}}` returned `400 Bad Request` with the plain text `mutations are not allowed when using GET` (not JSON with `errors`). I opened the first address again: the likes were still 12. | By HTTP conventions GET is safe: it can be repeated, prefetched and cached by browsers and proxies. A link with a mutation inside would change data merely because someone followed it, so the server refuses it. This is one of the few GraphQL cases with a real 400 status. | Nothing to fix: the refusal is correct and it really protected the data. Mutations are sent only with POST. I restored the starting data with `seed.sql` afterwards. |
+| 4 | `more_students.sql`: 3 and 20 students, the SQL counter | On the starting data (3 students, 6 enrollments) `try_n_plus_1.py` printed `students → enrollments → course  rows: 3  SQL queries: 7` and `enrollments → course, student  rows: 6  SQL queries: 7`. After `more_students.sql` the same two POSTs printed `rows: 20  SQL queries: 27` and `rows: 20  SQL queries: 24`. The SQL log (`SQL_ECHO=true`) showed one query for the students, then the same query for enrollments three times with the parameters 1, 2, 3, then three queries for courses. | N+1 from lazy loading in resolvers: the resolver of `enrollments` is called for each student and each call goes to the database. The first query costs 1 + N + distinct courses (1+3+3 = 7 and 1+20+6 = 27); the second costs 1 + distinct courses + distinct students (1+3+3 = 7 and 1+6+17 = 24, with only 20 of 23 enrollments because of `limit: 20`). Repeated courses are taken from the session's identity map, and `cached since` in the log refers to the query text, not to the result. The growth is not visible in GraphiQL: the query text, the status and the size of the answer stay the same, and only the counter shows it. | I did not fix it in this step on purpose: the measurement is the "before" picture. The fix is in step 6 (DataLoaders). In REST the same problem is cured once in the route (a JOIN or `selectinload`), but GraphQL does not know in advance which nested fields the client will choose. |
+| 5 | a DataLoader batch function that doesn't sort rows by key | The students query `{ students { name enrollments { course { title } } } }` failed with `Received wrong number of results in dataloader, expected: 3, received: 6` (`WrongNumberOfResultsReturned`). The enrollments query `{ enrollments { id course { title } } }` returned **no error**, but 4 of 6 enrollments (2, 4, 5, 6) showed someone else's course. | The loader hands out results by position: the i-th result goes to the i-th key. The naive function returned rows in the database order (`ORDER BY id DESC`), so rows did not match the order of keys. When the number of rows happened to equal the number of keys, nothing complained and the data was silently mixed up. | `git restore graphql_api.py` returned the original function, which groups rows by key into `groups` and returns them in the order of keys. The silent error is more dangerous than the loud one: an exception is noticed at once, wrong data goes to the user. |
+| 6 | six dangerous queries without protection and with it | **Before and after, `try_protection.py`:**<br>1. depth 6 (cycle): `data, no errors` → `'Cycle' exceeds maximum operation depth of 5`<br>2. 12 aliases: `data, no errors` → `12 aliases found. Allowed: 10`<br>3. `limit: -1`: raw database error `psycopg.errors.InvalidRowCountInLimitClause` → `limit must be between 1 and 100`<br>4. `id: "abc"`: `invalid literal for int() with base 10: 'abc'` → `Invalid ID: 'abc'`<br>5. id of 20 digits: raw `psycopg.errors.NumericValueOutOfRange` (bigint out of range) → `Unexpected error.`<br>6. introspection: `data, no errors` → `data, no errors` (it is still on, `GRAPHQL_INTROSPECTION=true`)<br>**Flood, `flood_likes.py`:** before: twelve `likeCourse` mutations in one POST all ran, likes went from 11 to 23 (`[12, 13, ..., 23]`), `SQL queries: 24`; after: `error: 12 aliases found. Allowed: 10` and `SQL queries: 0`. | In GraphQL the client chooses the depth of the query, the number of operations and the values of arguments. A deep cycle or 12 aliases are valid queries, so the server executed them, and the whole flood was one HTTP request (a limiter on requests would count it as one). An unhandled exception goes to `errors` with its full text, so Python and database messages leaked internal details (library names, the column type, the failed SQL). The limiters work on the parsed query, before any resolver runs, which is why the flood made 0 SQL queries. | I added `QueryDepthLimiter(max_depth=5)`, `MaxAliasesLimiter(max_alias_count=10)`, `check_limit` and `parse_id` (they raise our own `GraphQLError` with a clear message), and `MaskErrors` with `should_mask`, which hides unexpected exceptions behind `Unexpected error.` (the real text stays in the server log). The 20-digit id is an unforeseen case, so it is handled by `MaskErrors`, not by our check. The "My courses" query has depth 3, so it still works. I restored the starting data with `seed.sql` afterwards (11 likes again). |
+| 7 | introspection off, a typo in a field name | I set `GRAPHQL_INTROSPECTION=false` in `.env` and restarted the server. `{ __schema { queryType { name } } }` returned `data: null` and two errors: `GraphQL introspection has been disabled, but the requested query contained the field '__schema'.` (line 1, column 3) and the same for the field `queryType` (column 14). `{ cours { title } }` still returned `Cannot query field 'cours' on type 'Query'. Did you mean 'course' or 'courses'?` | Introspection is the way to ask the schema about itself (`__schema`, `__type`), and `DisableIntrospection` rejects such fields. The `Did you mean` hint comes from the query validator, which is separate and works as before, so a client can still guess the names of fields one typo at a time. Hiding the schema is not protection: it only makes it harder to read, and it does not decide who may read the data. | I deleted the line from `.env` and restarted the server, so introspection is on again (it is the default). Introspection is not authorization: access to data is restricted by permissions, not by the secrecy of the schema. |
+| 8 | client failures: a typo, no `errors` check, the API stopped | (a) A typo `titel` in the query of `/my-courses`: the page crashed with `GraphQLRequestError: Cannot query field 'titel' on type 'Course'...`, the real cause was in the message. (b) With the `errors` check in `lib/graphql.ts` commented out and the same typo: `TypeError: Cannot destructure property 'student' ... null`, a different error that says nothing about the typo. (c) With the API stopped: `TypeError: fetch failed`. | In (a) `gql` sees the `errors` key and throws an error with the real text. In (b) the answer was status 200 with `data: null` and `errors`, so `res.ok` passed, nothing checked `errors`, and the page crashed on `null` while the cause stayed unread in the response body. In (c) there was no answer at all, so this is a network failure, not a GraphQL error. | I put the typo and the `errors` check back and ran `git restore .` in `course-catalog`. `gql` checks `errors` and throws `GraphQLRequestError`, because status 200 is not enough; a network failure is a separate case that `fetch` reports itself. |
 
 ## Decisions
 
-- The API response is chosen by the constraint name, not by the message text
-  or by SQLSTATE: the text depends on the version and the language, and
-  SQLSTATE `23505` means "uniqueness violated" for any `UNIQUE`, while we have
-  two of them (the email and the pair course + student). The name tells them
-  apart exactly, which is why the names in the models must match the names in
-  the database (experiments 1 and 3). The error is caught after `commit()` and
-  not checked in advance with a `SELECT`, because between the check and the
-  insert another request can take the email, so the check goes stale. It is
-  safer to try the insert and handle the refusal: the database is the only
-  reliable judge.
-- A like is incremented with `UPDATE courses SET likes = likes + 1` and not by
-  reading the number into the program, because two simultaneous requests
-  would read the same value, both would write the same new value, and one
-  like would be lost. With `likes = likes + 1` the database does the adding
-  itself, and it locks the row while it does, so the second request adds to
-  the result of the first.
-- Migration `0002` is split into three steps because a required column cannot
-  be added to a table that already holds rows: there is no value for them, and
-  the database refuses (`NotNullViolation`). So I add the column with NULL
-  allowed, fill the existing rows with a rule I chose (elective courses get
-  `beginner`, the rest `intermediate`), and only then forbid NULL. The whole
-  migration runs in one transaction, so a failure at any step leaves the
-  database at version `0001`.
-
-## Migration 0002 self-check
-
-| What to check | Result |
-|---------------|--------|
-| Goal and steps | Yes. The goal is a required `level` field for courses; three steps: add the column with NULL, fill existing rows, forbid NULL. |
-| Data | Yes. Existing rows are filled by a rule (elective courses `beginner`, the rest `intermediate`) before NOT NULL is set. |
-| Renames and drops | Yes. Nothing is renamed or dropped; the only drop is in `downgrade()` (the `level` column). |
-| Rollback | Yes. `downgrade()` drops the column, and its values disappear. This is fine here because the values come back from the rule on the next upgrade; with hand-set levels, a rollback would destroy them. |
-| Verification | Yes. I read the SQL from `--sql`, ran upgrade -> downgrade -> upgrade, and `alembic check` is clean. |
-| History | Yes. One head (`alembic heads` prints `0002 (head)`); the migration is in the same commit as the model, schema and route changes. |
-| Application | Yes. `CourseOut` has a new required `level` field, `GET /courses` has a `level` filter, and `seed.sql` is updated. |
+- The rules and their errors live in `services.py`, and REST and GraphQL each
+  translate the error code in their own way. If both layers checked the rules
+  themselves, the dictionary of constraints and the `try/except` would be
+  copied twice and the copies would drift apart. With one service, a rule is
+  written once and each layer only changes the form of the answer: a status and
+  Problem Details in REST, an entry in `userErrors` in GraphQL.
+- Loaders are created in `Context`, once per request, not once per application:
+  a loader caches results and holds the request's session, so a global one
+  would show one user's data to another and would use a closed session. The
+  batch function matches rows to keys by value (a `groups` dictionary), not by
+  position, because the database returns rows in an order that does not have
+  to match the keys (experiment 5): a position mistake is silent.
+- For `limit` and `id` we wrote `check_limit` and `parse_id`, and `MaskErrors`
+  handles everything else. The first layer gives the client a clear message
+  (`Invalid ID: 'abc'`) for the cases we foresaw, so it can fix the query. The
+  second layer guards against the cases we did not foresee (a database failure,
+  a bug, a 20-digit id): the client only sees `Unexpected error.`, and the real
+  text stays in the server log, so no table names or SQL leak out. Without the
+  first layer every client mistake would look like a server failure; without the
+  second, any bug we did not think of would leak internals.~~~~
