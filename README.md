@@ -1,8 +1,7 @@
 # course-catalog-api
 
-Backend of the course catalog: FastAPI, SQLAlchemy 2.1, PostgreSQL, Alembic and
-GraphQL on Strawberry as a second entrance (Labs 4–8, "Advanced Web Technologies").
-REST and GraphQL work with one database and one services layer (`services.py`).
+Backend of the course catalog: FastAPI, SQLAlchemy, PostgreSQL, Alembic migrations,
+GraphQL on Strawberry, and JWT login with roles (Labs 4–9, "Advanced Web Technologies").
 
 ## How to run
 
@@ -28,9 +27,14 @@ python -m venv .venv
 .venv\Scripts\Activate.ps1
 Copy-Item .env.example .env
 
+# Generate the key that signs the tokens and put it into .env as SECRET_KEY=<the result>
+# (at least 32 characters: the application does not start without a key)
+python -c "import secrets; print(secrets.token_hex(32))"
+
 pip install -r requirements.txt
 alembic upgrade head
 psql -h localhost -U catalog_app -d course_catalog -v ON_ERROR_STOP=1 -f seed.sql
+python seed_users.py
 alembic check
 fastapi dev main.py
 ```
@@ -38,168 +42,115 @@ fastapi dev main.py
 REST docs: http://localhost:8000/docs. GraphiQL: http://localhost:8000/graphql.
 
 Check scripts (with the server running, in a second window):
-`python try_errors.py` (5 of 5), `python try_graphql.py` (8 of 8),
-`python try_n_plus_1.py` (3 and 3 SQL queries per GraphQL request),
-`python try_protection.py` and `python measure.py` (the "My courses" screen
-through REST and through GraphQL).
+`python check_users.py` (4 of 4), `python try_auth.py` (6 of 6),
+`python try_tokens.py` (9 of 9), `python try_timing.py`, `python try_access.py`
+(14 of 14), `python try_errors.py` (5 of 5), `python try_graphql_access.py` (9 of 9),
+`python try_graphql.py` (8 of 8), `python try_n_plus_1.py` (4 and 4 SQL queries),
+`python measure.py`, `python scan_routes.py` and `python scan_graphql.py`.
 
-The password `change-me` is for training; real projects don't commit passwords.
-`seed.sql` clears the tables first, so use it only on a training database.
-`more_students.sql` adds 17 students for the N+1 experiment: run it once, and
-restore the starting data with `seed.sql`.
+Demo users (course passwords; a real project never publishes them):
 
-## What changed in the API
+| E-mail | Role | Password |
+|--------|------|----------|
+| admin@example.com | admin | admin-demo-password |
+| aigerim@example.com | student (student 1) | aigerim-demo-pass |
+| daniyar@example.com | student (student 2) | daniyar-demo-pass |
+| asel@example.com | student (student 3) | asel-demo-password |
 
-- REST errors now use Problem Details (RFC 9457): content type
-  `application/problem+json`, with `type`, `title`, `status`, `detail` and
-  `instance`. The rules and their errors live in `services.py` (a `ServiceError`
-  with a code such as `EMAIL_TAKEN`), and `problem.py` translates the code into a
-  status and a `type` such as `.../already-enrolled`. Unknown addresses and wrong
-  methods also answer in this format. A Pydantic validation error (a name that is
-  too short) still comes in the old FastAPI format.
-- A new `/graphql` address (Strawberry) works alongside REST. GraphiQL is the
-  query editor that the server returns to a browser GET request; an ordinary
-  client sends a POST with JSON. The database session is created per request
-  through the context, as in the REST routes.
-- The schema has the `Course`, `Student` and `Enrollment` types, linked to each
-  other (a student has `enrollments`, an enrollment has a `course` and a
-  `student`), and the queries `courses`, `course`, `students`, `student` and
-  `enrollments`. The whole "My courses" screen is one query with three levels of
-  nesting.
-- Mutations `enroll` and `likeCourse` take one `input` (or an id) and return a
-  payload with `userErrors`. An expected rule error (already enrolled, unknown
-  course or student) arrives in `data`, in `userErrors`, with the same code that
-  REST turns into 409 or 404: it is an ordinary answer, not a failed request.
-  An unexpected error or an error in the query text arrives in `errors`. Both
-  kinds come with HTTP status 200. Mutations are accepted only with POST: a
-  mutation sent with GET gets a real 400.
-- The `X-SQL-Queries` header (`counter.py`) holds the number of SQL queries the
-  server ran for that HTTP request. A middleware puts a new counter into a
-  `ContextVar` before the request, and a listener on the SQLAlchemy
-  `before_cursor_execute` event adds one before every query. It is a measuring
-  tool: neither the response status nor the size of the JSON shows N+1, only
-  this number does.
-- Protection of `/graphql` (extensions in `graphql_api.py`): the depth of a query
-  is at most 5 (`QueryDepthLimiter`), a query may have at most 10 aliases
-  (`MaxAliasesLimiter`), `limit` must be from 1 to 100 (`check_limit`), an `id`
-  must be a number (`parse_id`), and the text of unexpected errors is replaced
-  with `Unexpected error.` (`MaskErrors`). The `GRAPHQL_INTROSPECTION` variable
-  in `.env` controls introspection: it is on by default, and with `false` the
-  server adds `DisableIntrospection` and rejects `__schema` queries.
-- Two new REST routes, needed for the REST version of the "My courses" screen:
-  `GET /students/{id}` returns one student (404 `student-not-found` if there is
-  none), and `GET /students/{id}/enrollments` returns the student's enrollments
-  with the course titles. `measure.py` compares the REST and GraphQL versions of
-  the screen.
+`seed.sql` also clears `users`: after it, always run `python seed_users.py`.
+`.env` (it holds `SECRET_KEY`) is never committed; `.env.example` has the key without a value.
 
-## Example queries
+## Access matrix
 
-The "My courses" query (in the GraphiQL Variables panel: `{"id": "2"}`):
+The codes come from `python try_access.py` (14 of 14 as expected). The "—" cell: the
+administrator has no student profile, so there is nobody to enroll "for yourself".
 
-```graphql
-query MyCourses($id: ID!) {
-  student(id: $id) {
-    name
-    enrollments {
-      id
-      course { title credits level }
-    }
-  }
-}
-```
+| Request | Anonymous | Student | Administrator |
+|---------|-----------|---------|---------------|
+| `GET /courses` | 200 | 200 | 200 |
+| `GET /me` | 401 | 200 | 200 |
+| `GET /enrollments` | 401 | 403 | 200 |
+| `POST /enrollments`, for yourself | 401 | 201 | — |
+| `POST /enrollments`, for another | 401 | 403 | 201 |
 
-It returns the student `Daniyar Bekov` and three enrollments, each with the title,
-credits and level of its course.
+## Open spots
 
-The `enroll` mutation (Variables: `{"input": {"courseId": "ai-integration", "studentId": "3"}}`):
+Found by `scan_routes.py` (11 routes, 8 of them answer without a token) and
+`scan_graphql.py` (11 fields, only `Query.me`, `Query.students` and `Student.email`
+are closed); not closed in this lab.
 
-```graphql
-mutation Enroll($input: EnrollInput!) {
-  enroll(input: $input) {
-    enrollment { id enrolledAt course { title } }
-    userErrors { code message }
-  }
-}
-```
+| Route or field | Verdict | How to close it |
+|----------------|---------|-----------------|
+| `GET /` | by design: a health check with no data | nothing to close |
+| `GET /courses` | by design: the public catalog | nothing to close |
+| `GET /courses/{id}` | by design: the public catalog | nothing to close |
+| `POST /courses/{id}/like` | hole: an anonymous client can like without limit and inflate the counter | require login and keep one like per user (a `likes` table with a unique pair) |
+| `POST /students` | hole: anyone can create student records | admin only, or create the student together with a registered user |
+| `GET /students/{id}` | hole: anyone can read a student's name and e-mail by guessing numbers | `CurrentUser` plus `can_access_student` |
+| `GET /students/{id}/enrollments` | hole: anyone can see another student's enrollments | `CurrentUser` plus `can_access_student` |
+| `GET /stats/courses` | by design: only totals per course, no personal data | admin only if the numbers become sensitive |
+| GraphQL `courses` | by design: the public catalog | nothing to close |
+| GraphQL `course` | by design: the public catalog | nothing to close |
+| GraphQL `student` | hole: the name is readable by anyone who guesses an id (only `email` is closed) | `IsSelfOrAdmin` on the query, or on `name` too |
+| GraphQL `enrollments` | hole: the list of all enrollments is public | `IsAdmin` on the query |
+| GraphQL `Course.enrollments` | hole: shows who is enrolled in a course, and through `student` their names | `IsAdmin` on the field |
+| GraphQL `Student.enrollments` | hole: anyone can read another student's enrollments | `IsSelfOrAdmin` on the field |
+| GraphQL `enroll` | hole: REST requires login and an owner check, this door has neither, so anyone can enroll anyone | the same rule as in REST (`CurrentUser` and `can_access_student`), best placed in the `services` layer so both doors share it |
+| GraphQL `likeCourse` | hole: the same as the REST like | the same fix as for the REST like |
 
-The answer when student 3 is already enrolled (status 200, no `errors`):
+## Threat table
 
-```json
-{
-  "data": {
-    "enroll": {
-      "enrollment": null,
-      "userErrors": [
-        {
-          "code": "ALREADY_ENROLLED",
-          "message": "Student is already enrolled in this course"
-        }
-      ]
-    }
-  }
-}
-```
+| Where | What can break | How it is covered | How I checked |
+|-------|----------------|-------------------|---------------|
+| The login form | guessing passwords; finding out which e-mails are registered from the error text or from the response time | one message "Incorrect email or password" for both cases, `DUMMY_HASH` so an unknown e-mail costs the same time, Argon2id makes every attempt expensive | `try_auth.py` (6 of 6), experiment 2 |
+| Passwords and the key | a database leak exposes passwords; a weak or published key lets anyone sign tokens | only Argon2id hashes with a salt are stored; `SECRET_KEY` is required, at least 32 characters, lives in `.env` outside git | `check_users.py` (every hash starts with `$argon2id$`), experiment 1, `git ls-files` shows no `.env` |
+| Token and role | a forged or edited token, the `none` algorithm, an expired token, another issuer, a role raised by hand | the signature is checked with a fixed algorithm list, `iss` and `exp` are required, and the role is read from the database on every request, not from the token | `try_tokens.py` (9 of 9), experiments 3 and 4 |
+| Permissions on objects | a student acting for another student; a closed GraphQL field leaking through another path | `require_admin` and `can_access_student` in REST, `IsSelfOrAdmin` on the `Student.email` field (which may be null) | `try_access.py` (14 of 14), `try_graphql_access.py` (9 of 9), experiments 5 and 6 |
+| Cookie and Next.js | a script on the page reading the token; a forged cookie passing the first check | the cookie is `HttpOnly`, `Secure`, `SameSite=Lax`, lives 15 minutes; `proxy.ts` only filters, and `verifySession()` asks the API next to the data | DevTools (flags, `document.cookie` is empty), experiment 7 |
+| Logout and lifetime | a stolen token keeps working after "Log out" | only the 15-minute lifetime (`exp`) limits it; the token is not revoked | experiment 8 |
 
-The same event in REST is `409` with `application/problem+json` and the type
-`.../already-enrolled`; an unknown course gives `COURSE_NOT_FOUND` in GraphQL and
-`404` `.../course-not-found` in REST.
+Deliberately not closed:
 
-## REST vs GraphQL comparison
-
-The "My courses" screen of student 2; numbers from `measure.py`, starting data.
-
-| Criterion | REST | GraphQL | Source |
-|-----------|------|---------|--------|
-| Requests and rounds per screen | 5 requests in 2 rounds (the course codes are known only after round 1) | 1 request in 1 round | `measure.py`, step 8 |
-| Bytes in the responses | 1145 (whole student, enrollment and course objects, with fields the screen does not show) | 339 (only the fields in the query) | `measure.py`, step 8 |
-| SQL queries per screen | 5 | 3 | `measure.py`, `X-SQL-Queries` |
-| SQL growth with more students | grows with the number of courses of the student (one query per course) | before DataLoaders: 7 and 7 on 3 students, 27 and 24 on 20 students for one POST; after them: 3 and 3 on both | `try_n_plus_1.py`, experiments 4–5 |
-| Error in the query text | HTTP status: 404 for an unknown address, 422 for invalid parameters | status 200, `data: null`, the `errors` key with a `Did you mean` hint | experiments 1 and 8 |
-| Expected rule error (repeated enrollment) | 409, `application/problem+json`, `type` ending `already-enrolled` | status 200, `userErrors[0].code = ALREADY_ENROLLED` | steps 1 and 4 |
-| HTTP cache | a GET has its own URL, so browsers, proxies and CDNs can cache it | everything goes to one URL by POST, so ordinary HTTP caching does not apply | lecture section 14 |
-| Protection from "expensive" queries | each route has its own query and limit, so the cost is fixed in advance | the client writes the query, so depth, aliases, argument values and error text need their own limits | experiments 6 and 7 |
-
-**Conclusion.** I would leave simple screens with a known shape on REST: a list of
-courses or one course needs one query, caches well and is cheap to protect. I would
-choose GraphQL for screens like "My courses", where the data comes from several
-related objects and the client needs a few fields: it took 1 request instead of 5
-and 339 bytes instead of 1145, and with DataLoaders it needs 3 SQL queries
-regardless of how many students there are. The price is extra work on the server:
-DataLoaders against N+1 (27 and 24 queries before them), protection against deep
-and heavy queries, and a client that checks `errors` because the status is 200.
+- Limiting login attempts. The counter has to live in a store that all server processes
+  share (the database or Redis): a counter in the memory of one process is split between
+  several processes, so the real limit is multiplied by their number. A limit on a single
+  e-mail alone is bad twice: an attacker can lock a victim out by sending wrong passwords,
+  and it does not stop trying one popular password against many e-mails. A reasonable rule
+  combines the e-mail and the IP address and slows the answer down gradually.
+- The token after "Log out". I would add a `token_version` number to `users`, put it into
+  the token and compare it in `get_optional_user`; logout increases the number, and every
+  older token stops working at once. It costs nothing extra because the user is already
+  loaded from the database on every request. The alternative is a list of revoked `jti`
+  values, but it needs a separate store that has to be cleaned up after the tokens expire.
 
 ## Experiment log
 
-| # | Experiment | What I saw | Cause | How I fixed it |
-|---|------------|------------|-------|----------------|
-| 1 | a typo in a field name, an argument name in `snake_case` | `{ course(id: "api-design") { titel } }` returned `data: null` and `errors`: `Cannot query field 'titel' on type 'Course'. Did you mean 'title', 'level', or 'likes'?` with `locations` (line 1, column 30). In the browser's Network tab the `graphql` request had status **200**. `courses(is_elective: true)` gave `Unknown argument 'is_elective' on field 'Query.courses'. Did you mean 'isElective'?`. REST for comparison: `/courses/no-such` gave 404 with Problem Details. | The engine checks the query against the schema before execution and refuses, but GraphQL reports query errors in the body, not in the HTTP status. Argument names in the schema are camelCase (Strawberry converts them from `snake_case`). | I fixed the names (`title`, `isElective`). Lesson: status 200 guarantees nothing, so a client must check for `errors`. |
-| 2 | `\| None` removed from the `course` query, a nonexistent course | With `-> CourseType` (the schema became `course(id: ID!): Course!`), `{ course(id: "nope") { title } }` returned `Cannot return null for non-nullable field Query.course.` with `path: ["course"]` instead of `{"data": {"course": null}}`; the server window showed a `TypeError` with the same text. With two aliases, `{ a: course(id: "api-design") { title } b: course(id: "nope") { title } }`, the answer was `data: null` and one error with `path: ["b"]`: field `a` worked, but its result vanished together with everything else. | A `!` field is a promise to the client that the value is never null, so a missing course breaks the promise and is treated as a server error. By the null propagation rule, a value that cannot be null passes the null up to the nearest parent that may be null; here that parent is the whole `data`. | I put `\| None` back: `course` is `Course` without `!` again, and the same two-alias query returned `{"data": {"a": {"title": "API Design: REST vs GraphQL"}, "b": null}}`. Lesson: the `!` sign should be given only where the value is always there. |
-| 3 | a mutation with the GET method | The address `/graphql?query={course(id:"api-design"){title likes}}` opened in the browser returned 200 and the data (12 likes after my earlier test mutation). The same address with `mutation{likeCourse(id:"api-design"){course{likes}}}` returned `400 Bad Request` with the plain text `mutations are not allowed when using GET` (not JSON with `errors`). I opened the first address again: the likes were still 12. | By HTTP conventions GET is safe: it can be repeated, prefetched and cached by browsers and proxies. A link with a mutation inside would change data merely because someone followed it, so the server refuses it. This is one of the few GraphQL cases with a real 400 status. | Nothing to fix: the refusal is correct and it really protected the data. Mutations are sent only with POST. I restored the starting data with `seed.sql` afterwards. |
-| 4 | `more_students.sql`: 3 and 20 students, the SQL counter | On the starting data (3 students, 6 enrollments) `try_n_plus_1.py` printed `students → enrollments → course  rows: 3  SQL queries: 7` and `enrollments → course, student  rows: 6  SQL queries: 7`. After `more_students.sql` the same two POSTs printed `rows: 20  SQL queries: 27` and `rows: 20  SQL queries: 24`. The SQL log (`SQL_ECHO=true`) showed one query for the students, then the same query for enrollments three times with the parameters 1, 2, 3, then three queries for courses. | N+1 from lazy loading in resolvers: the resolver of `enrollments` is called for each student and each call goes to the database. The first query costs 1 + N + distinct courses (1+3+3 = 7 and 1+20+6 = 27); the second costs 1 + distinct courses + distinct students (1+3+3 = 7 and 1+6+17 = 24, with only 20 of 23 enrollments because of `limit: 20`). Repeated courses are taken from the session's identity map, and `cached since` in the log refers to the query text, not to the result. The growth is not visible in GraphiQL: the query text, the status and the size of the answer stay the same, and only the counter shows it. | I did not fix it in this step on purpose: the measurement is the "before" picture. The fix is in step 6 (DataLoaders). In REST the same problem is cured once in the route (a JOIN or `selectinload`), but GraphQL does not know in advance which nested fields the client will choose. |
-| 5 | a DataLoader batch function that doesn't sort rows by key | The students query `{ students { name enrollments { course { title } } } }` failed with `Received wrong number of results in dataloader, expected: 3, received: 6` (`WrongNumberOfResultsReturned`). The enrollments query `{ enrollments { id course { title } } }` returned **no error**, but 4 of 6 enrollments (2, 4, 5, 6) showed someone else's course. | The loader hands out results by position: the i-th result goes to the i-th key. The naive function returned rows in the database order (`ORDER BY id DESC`), so rows did not match the order of keys. When the number of rows happened to equal the number of keys, nothing complained and the data was silently mixed up. | `git restore graphql_api.py` returned the original function, which groups rows by key into `groups` and returns them in the order of keys. The silent error is more dangerous than the loud one: an exception is noticed at once, wrong data goes to the user. |
-| 6 | six dangerous queries without protection and with it | **Before and after, `try_protection.py`:**<br>1. depth 6 (cycle): `data, no errors` → `'Cycle' exceeds maximum operation depth of 5`<br>2. 12 aliases: `data, no errors` → `12 aliases found. Allowed: 10`<br>3. `limit: -1`: raw database error `psycopg.errors.InvalidRowCountInLimitClause` → `limit must be between 1 and 100`<br>4. `id: "abc"`: `invalid literal for int() with base 10: 'abc'` → `Invalid ID: 'abc'`<br>5. id of 20 digits: raw `psycopg.errors.NumericValueOutOfRange` (bigint out of range) → `Unexpected error.`<br>6. introspection: `data, no errors` → `data, no errors` (it is still on, `GRAPHQL_INTROSPECTION=true`)<br>**Flood, `flood_likes.py`:** before: twelve `likeCourse` mutations in one POST all ran, likes went from 11 to 23 (`[12, 13, ..., 23]`), `SQL queries: 24`; after: `error: 12 aliases found. Allowed: 10` and `SQL queries: 0`. | In GraphQL the client chooses the depth of the query, the number of operations and the values of arguments. A deep cycle or 12 aliases are valid queries, so the server executed them, and the whole flood was one HTTP request (a limiter on requests would count it as one). An unhandled exception goes to `errors` with its full text, so Python and database messages leaked internal details (library names, the column type, the failed SQL). The limiters work on the parsed query, before any resolver runs, which is why the flood made 0 SQL queries. | I added `QueryDepthLimiter(max_depth=5)`, `MaxAliasesLimiter(max_alias_count=10)`, `check_limit` and `parse_id` (they raise our own `GraphQLError` with a clear message), and `MaskErrors` with `should_mask`, which hides unexpected exceptions behind `Unexpected error.` (the real text stays in the server log). The 20-digit id is an unforeseen case, so it is handled by `MaskErrors`, not by our check. The "My courses" query has depth 3, so it still works. I restored the starting data with `seed.sql` afterwards (11 likes again). |
-| 7 | introspection off, a typo in a field name | I set `GRAPHQL_INTROSPECTION=false` in `.env` and restarted the server. `{ __schema { queryType { name } } }` returned `data: null` and two errors: `GraphQL introspection has been disabled, but the requested query contained the field '__schema'.` (line 1, column 3) and the same for the field `queryType` (column 14). `{ cours { title } }` still returned `Cannot query field 'cours' on type 'Query'. Did you mean 'course' or 'courses'?` | Introspection is the way to ask the schema about itself (`__schema`, `__type`), and `DisableIntrospection` rejects such fields. The `Did you mean` hint comes from the query validator, which is separate and works as before, so a client can still guess the names of fields one typo at a time. Hiding the schema is not protection: it only makes it harder to read, and it does not decide who may read the data. | I deleted the line from `.env` and restarted the server, so introspection is on again (it is the default). Introspection is not authorization: access to data is restricted by permissions, not by the secrecy of the schema. |
-| 8 | client failures: a typo, no `errors` check, the API stopped | (a) A typo `titel` in the query of `/my-courses`: the page crashed with `GraphQLRequestError: Cannot query field 'titel' on type 'Course'...`, the real cause was in the message. (b) With the `errors` check in `lib/graphql.ts` commented out and the same typo: `TypeError: Cannot destructure property 'student' ... null`, a different error that says nothing about the typo. (c) With the API stopped: `TypeError: fetch failed`. | In (a) `gql` sees the `errors` key and throws an error with the real text. In (b) the answer was status 200 with `data: null` and `errors`, so `res.ok` passed, nothing checked `errors`, and the page crashed on `null` while the cause stayed unread in the response body. In (c) there was no answer at all, so this is a network failure, not a GraphQL error. | I put the typo and the `errors` check back and ran `git restore .` in `course-catalog`. `gql` checks `errors` and throws `GraphQLRequestError`, because status 200 is not enough; a network failure is a separate case that `fetch` reports itself. |
+| No. | Experiment | What I saw | Cause | How I fixed it |
+|-----|------------|------------|-------|----------------|
+| 1 | no key, a short key; two hashes of one password | Without `SECRET_KEY` in `.env`, `python -c "import config"` failed with `ValidationError: 1 validation error for Settings`, `secret_key`, `Field required [type=missing ...]`. With a short value (`<short>`, 7 characters) the error changed to `String should have at least 32 characters [type=string_too_short, input_value='<short>']`. Hashing `"correct horse battery staple"` took 42 ms and gave a string that splits into `argon2id`, `v=19`, `m=65536,t=3,p=4`, a salt and the hash itself. A second hash of the same password was a different string (`h1 == h2` is `False`), but both passed `verify` (`True True`), and a wrong password gave `False`. | `secret_key` has no default value and a minimum length (`Field(min_length=32)`), so the application refuses to start without a strong key instead of silently using a weak one; with a key like `"secret"` written in the code, anyone who reads the repository could sign a token for any user. The salt is new for every hash, so the same password gives different strings, and `verify` reads the algorithm, the parameters and the salt from the string itself, which is why there is no separate salt column. The 42 ms are deliberate: for a login it is a trifle, but someone guessing passwords pays it on every attempt, while a fast hash such as SHA-256 would let an attacker try a huge number of passwords per second. | I put the real 64-character key back in `.env` (it is not in git, and `.env.example` has `SECRET_KEY=` without a value). Lesson: no default key means no start, and 32 characters is the minimum for an HS256 signature. |
+| 2 | login time with and without `DUMMY_HASH` | `try_timing.py` sends a wrong password 40 times per case. With `DUMMY_HASH` the medians were <A> ms for an unknown e-mail and <B> ms for a known one: almost the same. After I rewrote `authenticate` so that it returns `None` at once when the user does not exist, the unknown e-mail dropped to <C> ms while the known one stayed at <D> ms, so the unknown e-mail answered about <E> times faster. Both cases still returned the same 401 and the same text. | With no user there is no hash to check, so the Argon2 work (the slow part) is skipped. The difference is visible from outside: a client that measures the time learns whether an e-mail is registered, although the message is identical (user enumeration by timing). | `git restore auth.py`: `authenticate` verifies the password against `DUMMY_HASH` when the user is missing, so both cases cost the same. After the restore `try_timing.py` showed two close numbers again. |
+| 3 | nine forged tokens; signature check turned off | With the normal code `try_tokens.py` printed 9 of 9: the valid token got 200, and the other eight (expired, signed with another key, another issuer, no `exp`, `sub` not a number, `sub` of a missing user, an edited payload with the old signature, the `none` algorithm) got 401. After I replaced `jwt.decode(...)` with `verify_signature: False`, the script printed 3 of 9. The valid token and the two broken `sub` cases still behaved correctly, but six became FAIL: expired, another key, another issuer, no `exp`, the edited payload and the `none` algorithm. The last two logged in as `admin@example.com`, so an attacker who writes `sub = 1` by hand became the administrator. | The signature is the only proof that the server issued the token. Without it the payload is plain text that anyone can write, and the checks of `exp`, `iss` and the algorithm are switched off together with it. The most important protection is the signature check with a fixed algorithm list (`algorithms=["HS256"]`): everything else relies on it. | `git restore security.py`; `try_tokens.py` printed 9 of 9 again. |
+| 4 | the role changes in the database, the token is the same | With one and the same administrator token, `GET /enrollments` gave 200. After `UPDATE users SET role = 'student'` the same token got 403, and after the role was set back to `admin` it got 200 again. The reverse for Aigerim: 403 as a student, 200 after `role = 'admin'`, 403 again after returning `student`. | The token carries only `sub`; the role is read from the `users` table on every request, so a change takes effect on the very next request. | Nothing to fix, this is the intended design; the roles were restored to `admin` and `student`. The price is one `SELECT` on every request. |
+| 5 | the owner check in `POST /enrollments` removed | With the two lines commented out, `try_access.py` printed 13 of 14, and the last row (student, "for another") showed `201 (want 403)`. In `/docs`, logged in as Aigerim, `POST /enrollments` with `studentId: 2` returned 201, and `psql` showed an enrollment of Daniyar in `web-security` that Aigerim had made. | The login still worked, so the server knew who the caller was, but nothing checked what that person may do: authentication without authorization. This differs from experiment 3, where the identity itself was forged (the signature failed); here the identity is genuine and the permission is missing. The access matrix caught it as one wrong cell. | I deleted the test enrollment with `DELETE FROM enrollments WHERE course_id = 'web-security'` and ran `git restore main.py`; `try_access.py` printed 14 of 14 again. |
+| 6 | the path closed, not the field; the closed field not nullable | (a) With the permission removed from `Student.email`, `try_graphql_access.py` printed 7 of 9: a student read Daniyar's e-mail through `student(id: "2")`, and the query `enrollments → student.email` returned `4 shown, 0 hidden`. (b) With the permission on the field but the type changed to a non-nullable `str`, it also printed 7 of 9, with `?` in two rows. In GraphiQL `{ student(id: "2") { name email } }` as Aigerim returned `"student": null`: the name was lost together with the denied e-mail. | (a) The `Student` type can be reached by several paths (`student`, `enrollments → student`), so a check on a root query closes only one of them; the protection belongs on the field of the type. (b) A denied field is replaced with null, and if the field cannot be null, the null rises to the nearest parent that may be null, here the whole student. | `git restore graphql_api.py` after each part; `try_graphql_access.py` printed 9 of 9. The rule for the README: the protection stands on the field of a type, not on the root query, and a closed field must allow null. |
+| 7 | a forged cookie; protection only in `proxy.ts` | (a) `curl localhost:3000/account` without a cookie and with `session=forged.token.value` both returned 307 to `/login`, but after the second one the backend window showed `GET /me ... 401`: the forgery passed `proxy.ts` and was rejected by `verifySession()`. (b) After I replaced `app/account/page.tsx` with a page without `verifySession()`, the request without a cookie still got 307, while the forged cookie got 200 and the "Secret account data" text. | `proxy.ts` only checks that a cookie exists (an optimistic check, it cannot verify a signature without asking the API). The real check is `verifySession()`, which sends the token to `/me` next to the data. | `git restore app/account/page.tsx`; the forged cookie got 307 again. |
+| 8 | the token after "Log out" | I logged in as Aigerim, copied the `session` cookie from DevTools and pressed "Log out" (the cookie disappeared and `/account` redirected to `/login`). The copied token sent straight to the API with `GET /me` still returned Aigerim's data. | "Log out" only deletes the cookie in the browser. The token itself is not revoked anywhere, so it stays valid until its `exp`, up to 15 minutes. | Not fixed, a deliberate choice for this lab. A stolen token can be limited by a short lifetime with a refresh token, by a `token_version` number in `users` that logout increases, or by a list of revoked `jti` values. |
 
 ## Decisions
 
-- The rules and their errors live in `services.py`, and REST and GraphQL each
-  translate the error code in their own way. If both layers checked the rules
-  themselves, the dictionary of constraints and the `try/except` would be
-  copied twice and the copies would drift apart. With one service, a rule is
-  written once and each layer only changes the form of the answer: a status and
-  Problem Details in REST, an entry in `userErrors` in GraphQL.
-- Loaders are created in `Context`, once per request, not once per application:
-  a loader caches results and holds the request's session, so a global one
-  would show one user's data to another and would use a closed session. The
-  batch function matches rows to keys by value (a `groups` dictionary), not by
-  position, because the database returns rows in an order that does not have
-  to match the keys (experiment 5): a position mistake is silent.
-- For `limit` and `id` we wrote `check_limit` and `parse_id`, and `MaskErrors`
-  handles everything else. The first layer gives the client a clear message
-  (`Invalid ID: 'abc'`) for the cases we foresaw, so it can fix the query. The
-  second layer guards against the cases we did not foresee (a database failure,
-  a bug, a 20-digit id): the client only sees `Unexpected error.`, and the real
-  text stays in the server log, so no table names or SQL leak out. Without the
-  first layer every client mistake would look like a server failure; without the
-  second, any bug we did not think of would leak internals.~~~~
+- The user's role is read from the database on every request and does not sit in the
+  token. I pay one extra `SELECT` per request, and I get a role change (a demotion, a
+  blocked user) that works at once instead of after the token expires. The token stays
+  small and carries only who the user is (`sub`), not what they may do; experiment 4
+  showed the same token changing its answer from 200 to 403 and back.
+- The closed GraphQL field allows null, and the permission hangs on the field of a type,
+  not on the root query. A type can be reached through several paths (`student`,
+  `enrollments → student`), so a check on one root query leaves the others open
+  (experiment 6a). And a denied field is replaced with null: if it could not be null, the
+  null would rise to the parent and the client would lose the whole student, not just the
+  e-mail (experiment 6b).
+- `proxy.ts` checks only that a cookie exists, while `verifySession()` stands next to the
+  data. The first check is not enough because anyone can set a cookie with any value:
+  `proxy.ts` cannot verify the signature without asking the API, and experiment 7b showed
+  a forged cookie opening a page that had no real check. The proxy is a fast filter that
+  saves a trip for visitors with no cookie, and the real decision is made where the data is.~~~~
