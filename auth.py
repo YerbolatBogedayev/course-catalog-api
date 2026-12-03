@@ -62,5 +62,18 @@ def get_current_user(user: Annotated[User | None, Depends(get_optional_user)]) -
         raise unauthorized("Not authenticated")
     return user
 
+def require_admin(user: CurrentUser) -> User:
+    if user.role != "admin":
+        raise HTTPException(403, "Admin role required")
+    return user
+
+
+AdminUser = Annotated[User, Depends(require_admin)]
+
+
+def can_access_student(user: User, student_id: int) -> bool:
+    """An administrator sees everyone, a student only themselves."""
+    return user.role == "admin" or user.student_id == student_id
+
 
 CurrentUser = Annotated[User, Depends(get_current_user)]
